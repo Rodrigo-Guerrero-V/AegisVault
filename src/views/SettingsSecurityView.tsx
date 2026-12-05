@@ -33,6 +33,7 @@ export function SettingsSecurityView({ onVaultMutated }: Props) {
   const [exportMasterPass, setExportMasterPass] = useState("");
   const [exportBackupPass, setExportBackupPass] = useState("");
   const [corruptRecoveryMsg, setCorruptRecoveryMsg] = useState<string | null>(null);
+  const [importMasterPass, setImportMasterPass] = useState("");
   const [importBackupPass, setImportBackupPass] = useState("");
 
   const [feedback, setFeedback] = useState<{ type: "ok" | "err"; msg: string } | null>(null);
@@ -165,6 +166,13 @@ export function SettingsSecurityView({ onVaultMutated }: Props) {
   };
 
   const handleImport = async () => {
+    if (!importMasterPass) {
+      setFeedback({
+        type: "err",
+        msg: "Confirma tu Contraseña Maestra actual para autorizar la importación.",
+      });
+      return;
+    }
     if (!importBackupPass) {
       setFeedback({
         type: "err",
@@ -175,7 +183,11 @@ export function SettingsSecurityView({ onVaultMutated }: Props) {
 
     setBusy(true);
     try {
-      const stats = await vaultCommands.importEncryptedBackup(importBackupPass);
+      const stats = await vaultCommands.importEncryptedBackup(
+        importMasterPass,
+        importBackupPass
+      );
+      setImportMasterPass("");
       setImportBackupPass("");
       onVaultMutated();
       const skippedTotal = stats.folders_skipped + stats.items_skipped;
@@ -460,19 +472,32 @@ export function SettingsSecurityView({ onVaultMutated }: Props) {
 
         <hr style={{ borderColor: "var(--border-subtle)", margin: "18px 0" }} />
 
-        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          <input
-            type="password"
-            className="text-input"
-            placeholder="Contraseña del respaldo .aegisvault a fusionar"
-            value={importBackupPass}
-            onChange={(e) => setImportBackupPass(e.target.value)}
-          />
-          <button type="button" className="btn btn-secondary" disabled={busy} onClick={handleImport}>
-            <Upload size={15} />
-            Importar respaldo
-          </button>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+          <div className="field-group">
+            <label className="field-label">Contraseña Maestra actual (verificación)</label>
+            <input
+              type="password"
+              className="text-input"
+              placeholder="Confirma tu Contraseña Maestra"
+              value={importMasterPass}
+              onChange={(e) => setImportMasterPass(e.target.value)}
+            />
+          </div>
+          <div className="field-group">
+            <label className="field-label">Contraseña del respaldo .aegisvault</label>
+            <input
+              type="password"
+              className="text-input"
+              placeholder="Contraseña del respaldo a fusionar"
+              value={importBackupPass}
+              onChange={(e) => setImportBackupPass(e.target.value)}
+            />
+          </div>
         </div>
+        <button type="button" className="btn btn-secondary" disabled={busy} onClick={handleImport}>
+          <Upload size={15} />
+          Importar respaldo
+        </button>
       </form>
     </div>
   );
