@@ -128,8 +128,8 @@ export const vaultCommands = {
       },
     }),
 
-  importEncryptedBackup: (backup_password: string) =>
+  importEncryptedBackup: (master_password: string, backup_password: string) =>
     invoke<ImportBackupStatsDto>("import_encrypted_backup", {
-      input: { backup_password },
+      input: { master_password, backup_password },
     }),
 };

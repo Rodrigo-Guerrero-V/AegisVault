@@ -65,6 +65,7 @@ pub struct RestoreBackupInput {
 
 #[derive(Debug, Deserialize)]
 pub struct ImportBackupInput {
+    pub master_password: String,
     pub backup_password: String,
 }
 
@@ -659,6 +660,8 @@ pub async fn restore_encrypted_backup(
     let bp = Zeroizing::new(input.backup_password);
     let new_mp = Zeroizing::new(input.new_master_password);
 
+    state.check_unlock_backoff()?;
+
     if !input.ack_no_recovery {
         return Err(VaultError::new(
             ErrorCode::ConsentRequired,
@@ -743,6 +746,9 @@ pub async fn restore_encrypted_backup(
     let (snapshot, vault_key, subkeys, sealed_vk, sealed_prefs, hello_mac) = match worker_res {
         Ok(res) => res,
         Err(err) => {
+            if err.code == ErrorCode::InvalidCredentials {
+                state.record_unlock_failure();
+            }
             // Conserva el archivo seleccionado para reintentar si la contraseña del respaldo fue errónea
             let _ = state.set_approved_restore_path(Some(source_path));
             return Err(err);
@@ -803,13 +809,78 @@ pub async fn import_encrypted_backup(
     if state.is_locked() {
         return Err(VaultError::locked());
     }
+    state.check_unlock_backoff()?;
 
+    let mp = Zeroizing::new(input.master_password);
     let bp = Zeroizing::new(input.backup_password);
+    if mp.is_empty() {
+        return Err(VaultError::validation(
+            "Ingresa tu contraseña maestra actual para autorizar la importación.",
+        ));
+    }
     if bp.is_empty() {
         return Err(VaultError::validation(
             "Ingresa la contraseña del archivo .aegisvault antes de importar.",
         ));
     }
+
+    let cfg = state
+        .db
+        .with_conn(|conn| Ok(load_vault_config(conn)?))?
+        .ok_or_else(|| VaultError::internal("Configuración ausente."))?;
+
+    let kdf_params = KdfParams {
+        mem_kib: cfg.kdf_mem_kib,
+        iterations: cfg.kdf_iterations,
+        parallelism: cfg.kdf_parallelism,
+    };
+    validate_kdf_params(kdf_params, ErrorCode::DataCorrupted)?;
+
+    // Reautenticación criptográfica obligatoria de la Contraseña Maestra bajo semáforo KDF
+    let verified_vk = {
+        let _kdf_permit = state
+            .kdf_semaphore
+            .acquire()
+            .await
+            .map_err(|_| VaultError::internal("Semáforo KDF cerrado."))?;
+
+        let salt = cfg.kdf_salt.clone();
+        let nonce = cfg.mk_wrap_nonce.clone();
+        let wrapped_vk = cfg.mk_wrapped_vk.clone();
+        let schema_ver = cfg.schema_version;
+
+        let res = tokio::task::spawn_blocking(move || -> VaultResult<_> {
+            let mk = derive_key_argon2id(&mp, &salt, kdf_params)?;
+            let aad = mk_wrap_aad(
+                schema_ver,
+                &salt,
+                kdf_params.mem_kib,
+                kdf_params.iterations,
+                kdf_params.parallelism,
+            );
+            unwrap_vault_key(&mk, &nonce, &wrapped_vk, &aad)
+        })
+        .await
+        .map_err(|_| VaultError::internal("Hilo KDF interrumpido al importar."))?;
+
+        match res {
+            Ok(vk) => vk,
+            Err(err) => {
+                if err.code == ErrorCode::InvalidCredentials {
+                    state.record_unlock_failure();
+                }
+                return Err(err);
+            }
+        }
+    };
+
+    state.with_unlocked(|session| {
+        if !session.vault_key.ct_eq(&verified_vk) {
+            return Err(VaultError::invalid_credentials());
+        }
+        Ok(())
+    })?;
+    state.reset_unlock_backoff();
 
     let picked = tokio::task::spawn_blocking(move || {
         app.dialog()
@@ -833,12 +904,25 @@ pub async fn import_encrypted_backup(
         .await
         .map_err(|_| VaultError::internal("Semáforo KDF cerrado."))?;
 
-    let snapshot = tokio::task::spawn_blocking(move || -> VaultResult<BackupSnapshot> {
+    let snapshot_res = tokio::task::spawn_blocking(move || -> VaultResult<BackupSnapshot> {
         let raw = read_bounded_backup_file(&source_path)?;
         open_backup_bytes(&raw, &bp)
     })
     .await
-    .map_err(|_| VaultError::internal("Hilo de importación interrumpido."))??;
+    .map_err(|_| VaultError::internal("Hilo de importación interrumpido."))?;
+
+    let snapshot = match snapshot_res {
+        Ok(snap) => {
+            state.reset_unlock_backoff();
+            snap
+        }
+        Err(err) => {
+            if err.code == ErrorCode::InvalidCredentials {
+                state.record_unlock_failure();
+            }
+            return Err(err);
+        }
+    };
 
     state.with_unlocked_mut(|session| {
         let stats = state.db.with_conn(|conn| {
