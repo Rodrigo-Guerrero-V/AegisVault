@@ -723,4 +723,25 @@ mod phase2_tests {
         assert_eq!(read_back, b"AEGISBAK_TEST_PAYLOAD");
         let _ = std::fs::remove_file(&tmp_path);
     }
+
+    #[test]
+    fn lock_now_restores_capture_protection_flag() {
+        let temp_db_path =
+            std::env::temp_dir().join(format!("aegis_privacy_lock_{}.db", Uuid::new_v4()));
+        let db = VaultDb::open_at(&temp_db_path).unwrap();
+        let state = AppState::new(db, 300, 25);
+
+        let vk = generate_random_key();
+        state.install_unlocked_key(vk, 300, 25, false).unwrap();
+        assert!(!state.capture_protection_enabled());
+
+        let locked = state
+            .lock_now(None, crate::state::LockReason::Manual)
+            .unwrap();
+        assert!(locked);
+        assert!(state.capture_protection_enabled());
+
+        drop(state);
+        let _ = std::fs::remove_file(&temp_db_path);
+    }
 }

@@ -329,10 +329,13 @@ impl AppState {
 
         if was_unlocked {
             self.clipboard.purge_if_matching_generation(app, None);
+            self.set_capture_protection(true);
             if let Err(err) = self.db.sanitize_on_lock() {
                 tracing::error!("Error saneando WAL al bloquear bóveda: {}", err);
             }
             if let Some(handle) = app {
+                #[cfg(not(test))]
+                crate::platform::window_privacy::apply_window_capture_protection(handle, true);
                 let _ = handle.emit("vault://locked", LockedEventPayload { reason });
             }
         }
