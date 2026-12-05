@@ -32,6 +32,11 @@ jobs:
         with:
           components: clippy
 
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
@@ -40,8 +45,14 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Audit frontend dependencies (npm audit)
+        run: npm audit --audit-level=high
+
       - name: Typecheck TypeScript frontend
         run: npx tsc --noEmit
+
+      - name: Audit Rust dependencies (cargo audit)
+        run: cargo audit --file src-tauri/Cargo.lock
 
       - name: Run Rust unit & security test suite
         run: cargo test --manifest-path src-tauri/Cargo.toml -- --nocapture
