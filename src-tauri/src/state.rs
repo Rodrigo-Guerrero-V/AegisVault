@@ -166,6 +166,16 @@ impl AppState {
             .store(self.monotonic_secs(), Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub fn last_activity_secs(&self) -> u64 {
+        self.last_activity_secs.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn set_last_activity_secs_for_test(&self, secs: u64) {
+        self.last_activity_secs.store(secs, Ordering::Release);
+    }
+
     pub fn set_security_prefs(&self, lock_timeout_secs: u64, clipboard_ttl_secs: u64) {
         let (clamped_lock, clamped_clip) =
             clamp_security_timers(lock_timeout_secs, clipboard_ttl_secs);
@@ -293,6 +303,23 @@ impl AppState {
                 self.touch_activity();
                 f(unlocked)
             }
+        }
+    }
+
+    /// Acceso de solo lectura a la sesión desbloqueada sin reiniciar el temporizador de inactividad
+    /// (ej. refresco pasivo de códigos TOTP en segundo plano).
+    pub fn with_unlocked_readonly<F, T>(&self, f: F) -> VaultResult<T>
+    where
+        F: FnOnce(&UnlockedSession) -> VaultResult<T>,
+    {
+        let guard = self
+            .session
+            .read()
+            .map_err(|_| VaultError::internal("RwLock de sesión envenenado."))?;
+
+        match &*guard {
+            VaultLockState::Locked => Err(VaultError::locked()),
+            VaultLockState::Unlocked(unlocked) => f(unlocked),
         }
     }
 
