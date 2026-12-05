@@ -1,7 +1,6 @@
 # Dependabot — AegisVault
-# Mantiene actualizadas las dependencias de npm, Cargo y GitHub Actions
-# con un PR por actualización, los lunes, para revisión manual antes de
-# fusionar (nada se fusiona solo: la CI debe estar en verde).
+# Agrupa actualizaciones minor/patch por ecosistema para revisión semanal en verde
+# e ignora saltos major que requieren migración manual de API.
 version: 2
 updates:
   # Frontend: React + TypeScript + Vite (package.json en la raíz)
@@ -11,6 +10,14 @@ updates:
       interval: "weekly"
       day: "monday"
     open-pull-requests-limit: 5
+    groups:
+      npm-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
 
   # Backend: Rust / Tauri (src-tauri/Cargo.toml + Cargo.lock)
   - package-ecosystem: "cargo"
@@ -19,6 +26,14 @@ updates:
       interval: "weekly"
       day: "monday"
     open-pull-requests-limit: 5
+    groups:
+      cargo-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
 
   # Workflows de CI y release (.github/workflows/)
   - package-ecosystem: "github-actions"
@@ -27,3 +42,11 @@ updates:
       interval: "weekly"
       day: "monday"
     open-pull-requests-limit: 5
+    groups:
+      actions-minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
