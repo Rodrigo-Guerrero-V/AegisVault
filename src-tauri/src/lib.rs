@@ -952,3 +952,840 @@ mod phase2_tests {
         let _ = std::fs::remove_file(&temp_bak_path);
     }
 }
+
+#[cfg(test)]
+mod ipc_vault_tests {
+    use uuid::Uuid;
+
+    use crate::commands::vault::{
+        delete_folder_impl, delete_item_impl, get_item_detail_impl, list_vault_index_impl,
+        save_folder_impl, save_item_impl, ListVaultIndexInput, OverviewPayload, SaveFolderInput,
+        SaveItemInput, SecretPayload,
+    };
+    use crate::crypto::{
+        aad::{item_overview_aad, item_secret_aad},
+        aead::encrypt_with_aad,
+        kdf::generate_random_key,
+    };
+    use crate::db::{
+        repo::{insert_item_row, UpsertItemRow},
+        schema::CURRENT_SCHEMA_VERSION,
+        VaultDb,
+    };
+    use crate::error::ErrorCode;
+    use crate::state::AppState;
+
+    struct TempVault {
+        db_path: std::path::PathBuf,
+        state: AppState,
+    }
+
+    impl TempVault {
+        fn locked() -> Self {
+            let db_path =
+                std::env::temp_dir().join(format!("aegis_ipc_test_{}.db", Uuid::new_v4()));
+            let db = VaultDb::open_at(&db_path).unwrap();
+            let state = AppState::new(db, 300, 25);
+            Self { db_path, state }
+        }
+
+        fn unlocked() -> Self {
+            let v = Self::locked();
+            let vk = generate_random_key();
+            v.state.install_unlocked_key(vk, 300, 25, true).unwrap();
+            v
+        }
+    }
+
+    impl Drop for TempVault {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.db_path);
+        }
+    }
+
+    fn note_input(title: &str, body: &str, folder_id: Option<String>) -> SaveItemInput {
+        SaveItemInput {
+            id: None,
+            folder_id,
+            item_type: "note".into(),
+            favorite: false,
+            overview: OverviewPayload {
+                title: title.into(),
+                subtitle: String::new(),
+                urls: vec![],
+                tags: vec![],
+            },
+            secret: SecretPayload::Note { body: body.into() },
+        }
+    }
+
+    fn login_input(title: &str, password: &str, totp_uri: Option<String>) -> SaveItemInput {
+        SaveItemInput {
+            id: None,
+            folder_id: None,
+            item_type: "login".into(),
+            favorite: false,
+            overview: OverviewPayload {
+                title: title.into(),
+                subtitle: "alice@example.com".into(),
+                urls: vec!["https://example.com".into()],
+                tags: vec!["work".into()],
+            },
+            secret: SecretPayload::Login {
+                username: "alice@example.com".into(),
+                password: password.into(),
+                totp_uri,
+                notes: None,
+                password_history: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn locked_vault_rejects_all_six_vault_commands() {
+        let v = TempVault::locked();
+
+        assert_eq!(
+            list_vault_index_impl(
+                &v.state,
+                ListVaultIndexInput {
+                    search_query: None,
+                    folder_id: None,
+                    item_type: None,
+                },
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::VaultLocked
+        );
+        assert_eq!(
+            get_item_detail_impl(&v.state, Uuid::new_v4().to_string())
+                .unwrap_err()
+                .code,
+            ErrorCode::VaultLocked
+        );
+        assert_eq!(
+            save_item_impl(&v.state, note_input("Titulo", "Cuerpo", None))
+                .unwrap_err()
+                .code,
+            ErrorCode::VaultLocked
+        );
+        assert_eq!(
+            delete_item_impl(&v.state, Uuid::new_v4().to_string())
+                .unwrap_err()
+                .code,
+            ErrorCode::VaultLocked
+        );
+        assert_eq!(
+            save_folder_impl(
+                &v.state,
+                SaveFolderInput {
+                    id: None,
+                    name: "Trabajo".into(),
+                },
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::VaultLocked
+        );
+        assert_eq!(
+            delete_folder_impl(&v.state, Uuid::new_v4().to_string())
+                .unwrap_err()
+                .code,
+            ErrorCode::VaultLocked
+        );
+    }
+
+    #[test]
+    fn save_folder_handles_valid_empty_invalid_huge_and_wrong_type_inputs() {
+        let v = TempVault::unlocked();
+
+        // Valid: crea y recorta espacios, luego actualiza usando su id
+        let created = save_folder_impl(
+            &v.state,
+            SaveFolderInput {
+                id: None,
+                name: "  Finanzas  ".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(created.name, "Finanzas");
+        assert!(!created.id.is_empty());
+
+        let updated = save_folder_impl(
+            &v.state,
+            SaveFolderInput {
+                id: Some(created.id.clone()),
+                name: "Finanzas 2026".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.name, "Finanzas 2026");
+
+        // Boundary exacto de 512 bytes
+        let max_folder = save_folder_impl(
+            &v.state,
+            SaveFolderInput {
+                id: Some("   ".into()),
+                name: "f".repeat(512),
+            },
+        )
+        .unwrap();
+        assert_ne!(max_folder.id.trim(), "");
+
+        // Empty: vacío o solo whitespace
+        for empty_name in ["", "   \t\n  "] {
+            let err = save_folder_impl(
+                &v.state,
+                SaveFolderInput {
+                    id: None,
+                    name: empty_name.into(),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::ValidationError);
+        }
+
+        // Huge: > 512 bytes ASCII, multibyte UTF-8 y 1 MiB
+        for huge_name in ["a".repeat(513), "🚀".repeat(200), "z".repeat(1_000_000)] {
+            let err = save_folder_impl(
+                &v.state,
+                SaveFolderInput {
+                    id: None,
+                    name: huge_name,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::ValidationError);
+        }
+
+        // Invalid / enorme id no debe provocar panic
+        let custom_id_res = save_folder_impl(
+            &v.state,
+            SaveFolderInput {
+                id: Some("x".repeat(8_192)),
+                name: "Carpeta id largo".into(),
+            },
+        );
+        assert!(custom_id_res.is_ok());
+
+        // Wrong-type en deserialización IPC JSON
+        for bad_json in [
+            r#"{"name": 123}"#,
+            r#"{"id": 42, "name": "Ok"}"#,
+            r#"{"id": null}"#,
+        ] {
+            assert!(serde_json::from_str::<SaveFolderInput>(bad_json).is_err());
+        }
+    }
+
+    #[test]
+    fn save_item_handles_valid_empty_invalid_huge_and_wrong_type_inputs() {
+        let v = TempVault::unlocked();
+        let folder = save_folder_impl(
+            &v.state,
+            SaveFolderInput {
+                id: None,
+                name: "General".into(),
+            },
+        )
+        .unwrap();
+
+        // Valid: login + rotación de contraseña preserva password_history
+        let login = save_item_impl(
+            &v.state,
+            login_input(
+                "Correo",
+                "ClaveInicial#2026",
+                Some("otpauth://totp/Acme:alice@example.com?secret=JBSWY3DPEHPK3PXP".into()),
+            ),
+        )
+        .unwrap();
+
+        let mut rotated = login_input("Correo", "ClaveNueva#2026", None);
+        rotated.id = Some(login.id.clone());
+        save_item_impl(&v.state, rotated).unwrap();
+
+        let detail = get_item_detail_impl(&v.state, login.id.clone()).unwrap();
+        match &detail.secret {
+            SecretPayload::Login {
+                password,
+                password_history,
+                ..
+            } => {
+                assert_eq!(password, "ClaveNueva#2026");
+                assert_eq!(password_history.len(), 1);
+                assert_eq!(password_history[0].password, "ClaveInicial#2026");
+            }
+            other => panic!("Se esperaba SecretPayload::Login, llegó {other:?}"),
+        }
+
+        // Valid: card auto-enmascara últimos 4 dígitos cuando subtitle está vacío, y soporta < 4 dígitos
+        let card = save_item_impl(
+            &v.state,
+            SaveItemInput {
+                id: None,
+                folder_id: Some(folder.id.clone()),
+                item_type: "card".into(),
+                favorite: true,
+                overview: OverviewPayload {
+                    title: "Visa".into(),
+                    subtitle: String::new(),
+                    urls: vec![],
+                    tags: vec![],
+                },
+                secret: SecretPayload::Card {
+                    cardholder_name: "Alice".into(),
+                    card_number: "4111-1111-1111-4242".into(),
+                    exp_month: "12".into(),
+                    exp_year: "2030".into(),
+                    cvv: "123".into(),
+                    pin: None,
+                    notes: None,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(card.subtitle, "•••• 4242");
+
+        let short_card = save_item_impl(
+            &v.state,
+            SaveItemInput {
+                id: None,
+                folder_id: None,
+                item_type: "card".into(),
+                favorite: false,
+                overview: OverviewPayload {
+                    title: "Tarjeta Corta".into(),
+                    subtitle: String::new(),
+                    urls: vec![],
+                    tags: vec![],
+                },
+                secret: SecretPayload::Card {
+                    cardholder_name: "Bob".into(),
+                    card_number: "12".into(),
+                    exp_month: "01".into(),
+                    exp_year: "2028".into(),
+                    cvv: "000".into(),
+                    pin: None,
+                    notes: None,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(short_card.subtitle, "");
+
+        // Valid boundary: título 512 bytes y nota 256 KiB exactos; también nota vacía
+        assert!(save_item_impl(&v.state, note_input(&"t".repeat(512), &"b".repeat(262_144), None)).is_ok());
+        assert!(save_item_impl(&v.state, note_input("Nota vacía", "", None)).is_ok());
+
+        // Empty: título vacío/whitespace, contraseña login vacía, item_type vacío
+        assert_eq!(
+            save_item_impl(&v.state, note_input("", "body", None))
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationError
+        );
+        assert_eq!(
+            save_item_impl(&v.state, note_input("   ", "body", None))
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationError
+        );
+        assert_eq!(
+            save_item_impl(&v.state, login_input("SinClave", "", None))
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationError
+        );
+        let mut empty_type = note_input("TipoVacío", "body", None);
+        empty_type.item_type = String::new();
+        assert_eq!(
+            save_item_impl(&v.state, empty_type).unwrap_err().code,
+            ErrorCode::ValidationError
+        );
+
+        // Invalid: carpeta inexistente, TOTP inválido, cambio de categoría en actualización
+        assert_eq!(
+            save_item_impl(
+                &v.state,
+                note_input("Huerfana", "body", Some("carpeta-inexistente".into())),
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationError
+        );
+        assert_eq!(
+            save_item_impl(
+                &v.state,
+                login_input(
+                    "BadTotp",
+                    "Clave#1234",
+                    Some("otpauth://hotp/Test?secret=JBSWY3DPEHPK3PXP".into()),
+                ),
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationError
+        );
+        assert_eq!(
+            save_item_impl(&v.state, login_input("BadTotpMb", "Clave#1234", Some("123456789é…".into())))
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationError
+        );
+        let mut mutating_type = note_input("CambioCategoria", "body", None);
+        mutating_type.id = Some(login.id.clone());
+        assert_eq!(
+            save_item_impl(&v.state, mutating_type).unwrap_err().code,
+            ErrorCode::ValidationError
+        );
+
+        // Huge: título > 512 bytes (ASCII y UTF-8), password/notes/body > 256 KiB
+        assert_eq!(
+            save_item_impl(&v.state, note_input(&"x".repeat(513), "ok", None))
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationError
+        );
+        assert_eq!(
+            save_item_impl(&v.state, note_input(&"🔐".repeat(200), "ok", None))
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationError
+        );
+        assert_eq!(
+            save_item_impl(&v.state, login_input("HugePass", &"p".repeat(262_145), None))
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationError
+        );
+        let mut huge_login_notes = login_input("HugeLoginNotes", "Clave#1234", None);
+        if let SecretPayload::Login { ref mut notes, .. } = huge_login_notes.secret {
+            *notes = Some("n".repeat(262_145));
+        }
+        assert_eq!(
+            save_item_impl(&v.state, huge_login_notes).unwrap_err().code,
+            ErrorCode::ValidationError
+        );
+        assert_eq!(
+            save_item_impl(&v.state, note_input("HugeNote", &"b".repeat(262_145), None))
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationError
+        );
+        assert_eq!(
+            save_item_impl(
+                &v.state,
+                SaveItemInput {
+                    id: None,
+                    folder_id: None,
+                    item_type: "card".into(),
+                    favorite: false,
+                    overview: OverviewPayload {
+                        title: "HugeCardNotes".into(),
+                        subtitle: String::new(),
+                        urls: vec![],
+                        tags: vec![],
+                    },
+                    secret: SecretPayload::Card {
+                        cardholder_name: "Alice".into(),
+                        card_number: "4111".into(),
+                        exp_month: "01".into(),
+                        exp_year: "2030".into(),
+                        cvv: "123".into(),
+                        pin: None,
+                        notes: Some("c".repeat(262_145)),
+                    },
+                },
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ValidationError
+        );
+
+        // Wrong-type: item_type != secret.expected_item_type()
+        for bad_type in ["login", "card", "ssh_key"] {
+            let mut mismatch = note_input("Mismatch", "body", None);
+            mismatch.item_type = bad_type.into();
+            assert_eq!(
+                save_item_impl(&v.state, mismatch).unwrap_err().code,
+                ErrorCode::ValidationError
+            );
+        }
+
+        // Wrong-type en deserialización IPC JSON
+        for bad_json in [
+            r#"{"item_type":"note","favorite":"yes","overview":{"title":"A","subtitle":"","urls":[],"tags":[]},"secret":{"kind":"note","body":"x"}}"#,
+            r#"{"item_type":"note","favorite":false,"overview":{"title":123,"subtitle":"","urls":[],"tags":[]},"secret":{"kind":"note","body":"x"}}"#,
+            r#"{"item_type":"note","favorite":false,"overview":{"title":"A","subtitle":"","urls":[],"tags":[]},"secret":{"kind":"ssh_key","key":"x"}}"#,
+        ] {
+            assert!(serde_json::from_str::<SaveItemInput>(bad_json).is_err());
+        }
+    }
+
+    #[test]
+    fn list_vault_index_handles_valid_empty_invalid_huge_and_wrong_type_inputs() {
+        let v = TempVault::unlocked();
+
+        // Empty vault
+        let empty = list_vault_index_impl(
+            &v.state,
+            ListVaultIndexInput {
+                search_query: None,
+                folder_id: None,
+                item_type: None,
+            },
+        )
+        .unwrap();
+        assert!(empty.folders.is_empty());
+        assert!(empty.items_overview.is_empty());
+        assert_eq!(empty.corrupted_count, 0);
+
+        // Poblar carpetas e ítems para probar orden y filtros
+        let f_beta = save_folder_impl(
+            &v.state,
+            SaveFolderInput {
+                id: None,
+                name: "Beta".into(),
+            },
+        )
+        .unwrap();
+        let f_alpha = save_folder_impl(
+            &v.state,
+            SaveFolderInput {
+                id: None,
+                name: "alpha".into(),
+            },
+        )
+        .unwrap();
+
+        let mut fav_item = note_input("Zeta Fav", "secreto", Some(f_alpha.id.clone()));
+        fav_item.favorite = true;
+        fav_item.overview.tags = vec!["Infra".into()];
+        save_item_impl(&v.state, fav_item).unwrap();
+
+        let mut regular_login = login_input("Banco", "ClaveSegura#9", None);
+        regular_login.folder_id = Some(f_beta.id.clone());
+        regular_login.overview.urls = vec!["https://portal.banco.cl".into()];
+        save_item_impl(&v.state, regular_login).unwrap();
+
+        // Valid: orden alfabético en carpetas y favoritos primero en ítems
+        let all = list_vault_index_impl(
+            &v.state,
+            ListVaultIndexInput {
+                search_query: Some("   ".into()),
+                folder_id: None,
+                item_type: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(all.folders.len(), 2);
+        assert_eq!(all.folders[0].name, "alpha");
+        assert_eq!(all.folders[1].name, "Beta");
+        assert_eq!(all.items_overview.len(), 2);
+        assert_eq!(all.items_overview[0].title, "Zeta Fav");
+
+        // Valid filters: folder_id, item_type, search_query por url/tag
+        let by_folder = list_vault_index_impl(
+            &v.state,
+            ListVaultIndexInput {
+                search_query: None,
+                folder_id: Some(f_beta.id),
+                item_type: Some("login".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(by_folder.items_overview.len(), 1);
+        assert_eq!(by_folder.items_overview[0].title, "Banco");
+
+        let by_tag = list_vault_index_impl(
+            &v.state,
+            ListVaultIndexInput {
+                search_query: Some("  INFRA ".into()),
+                folder_id: None,
+                item_type: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(by_tag.items_overview.len(), 1);
+        assert_eq!(by_tag.items_overview[0].title, "Zeta Fav");
+
+        // Empty / Invalid / Huge filtros no fallan ni hacen panic
+        for input in [
+            ListVaultIndexInput {
+                search_query: None,
+                folder_id: Some(String::new()),
+                item_type: None,
+            },
+            ListVaultIndexInput {
+                search_query: None,
+                folder_id: Some("carpeta-inexistente".into()),
+                item_type: None,
+            },
+            ListVaultIndexInput {
+                search_query: None,
+                folder_id: None,
+                item_type: Some("tipo_desconocido".into()),
+            },
+            ListVaultIndexInput {
+                search_query: Some("q".repeat(500_000)),
+                folder_id: None,
+                item_type: None,
+            },
+        ] {
+            let res = list_vault_index_impl(&v.state, input).unwrap();
+            assert!(res.items_overview.is_empty());
+        }
+
+        // Wrong-type en deserialización IPC JSON
+        for bad_json in [
+            r#"{"search_query": 123}"#,
+            r#"{"folder_id": false}"#,
+            r#"{"item_type": []}"#,
+        ] {
+            assert!(serde_json::from_str::<ListVaultIndexInput>(bad_json).is_err());
+        }
+    }
+
+    #[test]
+    fn get_item_detail_handles_valid_empty_invalid_huge_and_wrong_type_inputs() {
+        let v = TempVault::unlocked();
+
+        // Valid: login con TOTP válido
+        let saved = save_item_impl(
+            &v.state,
+            login_input(
+                "GitHub",
+                "ClaveGitHub#2026",
+                Some("otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP".into()),
+            ),
+        )
+        .unwrap();
+
+        let detail = get_item_detail_impl(&v.state, saved.id.clone()).unwrap();
+        assert_eq!(detail.id, saved.id);
+        assert_eq!(detail.overview.title, "GitHub");
+        assert!(detail.current_totp.is_some());
+        assert!(detail.totp_error.is_none());
+
+        // Empty, Invalid (UUID inexistente e inyección SQL), Huge
+        for bad_id in [
+            String::new(),
+            "   ".into(),
+            Uuid::new_v4().to_string(),
+            "' OR 1=1 --".into(),
+            "x".repeat(100_000),
+        ] {
+            let err = get_item_detail_impl(&v.state, bad_id).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ValidationError);
+        }
+
+        // Wrong-type / datos corruptos en DB: ciphertext inválido y JSON de tipo erróneo bajo AEAD válido
+        let bad_aead_id = Uuid::new_v4().to_string();
+        let bad_ov_json_id = Uuid::new_v4().to_string();
+        let bad_sec_json_id = Uuid::new_v4().to_string();
+
+        v.state
+            .with_unlocked(|session| {
+                let valid_ov = serde_json::to_vec(&OverviewPayload {
+                    title: "Corrupto".into(),
+                    subtitle: String::new(),
+                    urls: vec![],
+                    tags: vec![],
+                })
+                .unwrap();
+
+                let ov_wrong_json = encrypt_with_aad(
+                    &session.subkeys.overview_key,
+                    b"12345",
+                    &item_overview_aad(CURRENT_SCHEMA_VERSION, &bad_ov_json_id, "note"),
+                )
+                .unwrap();
+                let sec_valid = encrypt_with_aad(
+                    &session.subkeys.secret_key,
+                    br#"{"kind":"note","body":"ok"}"#,
+                    &item_secret_aad(CURRENT_SCHEMA_VERSION, &bad_ov_json_id, "note"),
+                )
+                .unwrap();
+
+                let ov_valid = encrypt_with_aad(
+                    &session.subkeys.overview_key,
+                    &valid_ov,
+                    &item_overview_aad(CURRENT_SCHEMA_VERSION, &bad_sec_json_id, "note"),
+                )
+                .unwrap();
+                let sec_wrong_json = encrypt_with_aad(
+                    &session.subkeys.secret_key,
+                    br#"{"kind":"unknown_variant"}"#,
+                    &item_secret_aad(CURRENT_SCHEMA_VERSION, &bad_sec_json_id, "note"),
+                )
+                .unwrap();
+
+                v.state.db.with_conn(|conn| {
+                    insert_item_row(
+                        conn,
+                        &UpsertItemRow {
+                            id: &bad_aead_id,
+                            folder_id: None,
+                            item_type: "note",
+                            favorite: false,
+                            overview_nonce: &[1u8; 12],
+                            overview_ciphertext: &[2u8; 32],
+                            secret_nonce: &[3u8; 12],
+                            secret_ciphertext: &[4u8; 32],
+                            now: 100,
+                        },
+                    )?;
+                    insert_item_row(
+                        conn,
+                        &UpsertItemRow {
+                            id: &bad_ov_json_id,
+                            folder_id: None,
+                            item_type: "note",
+                            favorite: false,
+                            overview_nonce: &ov_wrong_json.nonce,
+                            overview_ciphertext: &ov_wrong_json.ciphertext,
+                            secret_nonce: &sec_valid.nonce,
+                            secret_ciphertext: &sec_valid.ciphertext,
+                            now: 100,
+                        },
+                    )?;
+                    insert_item_row(
+                        conn,
+                        &UpsertItemRow {
+                            id: &bad_sec_json_id,
+                            folder_id: None,
+                            item_type: "note",
+                            favorite: false,
+                            overview_nonce: &ov_valid.nonce,
+                            overview_ciphertext: &ov_valid.ciphertext,
+                            secret_nonce: &sec_wrong_json.nonce,
+                            secret_ciphertext: &sec_wrong_json.ciphertext,
+                            now: 100,
+                        },
+                    )?;
+                    Ok(())
+                })
+            })
+            .unwrap();
+
+        for corrupt_id in [bad_aead_id, bad_ov_json_id, bad_sec_json_id] {
+            let err = get_item_detail_impl(&v.state, corrupt_id).unwrap_err();
+            assert_eq!(err.code, ErrorCode::DataCorrupted);
+        }
+
+        // Wrong-type en deserialización IPC JSON para item_id
+        for bad_json in ["123", "null", "{}"] {
+            assert!(serde_json::from_str::<String>(bad_json).is_err());
+        }
+    }
+
+    #[test]
+    fn delete_item_and_delete_folder_handle_valid_empty_invalid_huge_and_wrong_type_inputs() {
+        let v = TempVault::unlocked();
+
+        let folder = save_folder_impl(
+            &v.state,
+            SaveFolderInput {
+                id: None,
+                name: "Trabajo".into(),
+            },
+        )
+        .unwrap();
+        let item_in_folder =
+            save_item_impl(&v.state, note_input("En carpeta", "contenido", Some(folder.id.clone())))
+                .unwrap();
+        let item_to_delete =
+            save_item_impl(&v.state, note_input("Para borrar", "contenido", None)).unwrap();
+
+        // delete_item: empty, invalid/SQLi, huge, wrong-type (folder_id pasado como item_id) no borran nada
+        for noop_id in [
+            String::new(),
+            "   ".into(),
+            Uuid::new_v4().to_string(),
+            "'; DROP TABLE items; --".into(),
+            "x".repeat(100_000),
+            folder.id.clone(),
+        ] {
+            assert!(delete_item_impl(&v.state, noop_id).is_ok());
+        }
+        assert_eq!(
+            list_vault_index_impl(
+                &v.state,
+                ListVaultIndexInput {
+                    search_query: None,
+                    folder_id: None,
+                    item_type: None,
+                },
+            )
+            .unwrap()
+            .items_overview
+            .len(),
+            2
+        );
+
+        // delete_item válido elimina el ítem de caché y DB
+        delete_item_impl(&v.state, item_to_delete.id.clone()).unwrap();
+        assert_eq!(
+            get_item_detail_impl(&v.state, item_to_delete.id.clone())
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationError
+        );
+
+        // delete_folder: empty, invalid/SQLi, huge, wrong-type (item_id pasado como folder id) no borran nada
+        for noop_id in [
+            String::new(),
+            "   ".into(),
+            Uuid::new_v4().to_string(),
+            "1 OR 1=1".into(),
+            "f".repeat(100_000),
+            item_in_folder.id.clone(),
+        ] {
+            assert!(delete_folder_impl(&v.state, noop_id).is_ok());
+        }
+        assert_eq!(
+            list_vault_index_impl(
+                &v.state,
+                ListVaultIndexInput {
+                    search_query: None,
+                    folder_id: None,
+                    item_type: None,
+                },
+            )
+            .unwrap()
+            .folders
+            .len(),
+            1
+        );
+
+        // delete_folder válido elimina carpeta y desvincula el ítem sin eliminarlo
+        delete_folder_impl(&v.state, folder.id).unwrap();
+        let after = list_vault_index_impl(
+            &v.state,
+            ListVaultIndexInput {
+                search_query: None,
+                folder_id: None,
+                item_type: None,
+            },
+        )
+        .unwrap();
+        assert!(after.folders.is_empty());
+        assert_eq!(after.items_overview.len(), 1);
+        assert_eq!(after.items_overview[0].id, item_in_folder.id);
+        assert_eq!(after.items_overview[0].folder_id, None);
+        assert_eq!(
+            get_item_detail_impl(&v.state, item_in_folder.id.clone())
+                .unwrap()
+                .folder_id,
+            None
+        );
+
+        // Wrong-type en deserialización IPC JSON para id/item_id
+        for bad_json in ["123", "null", "[]"] {
+            assert!(serde_json::from_str::<String>(bad_json).is_err());
+        }
+    }
+}

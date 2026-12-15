@@ -360,9 +360,8 @@ pub fn decrypt_item_secret(
         .map_err(|_| VaultError::data_corrupted("Payload secreto corrupto o incompatible."))
 }
 
-#[tauri::command]
-pub fn list_vault_index(
-    state: State<'_, AppState>,
+pub fn list_vault_index_impl(
+    state: &AppState,
     input: ListVaultIndexInput,
 ) -> VaultResult<VaultIndexDto> {
     state.with_unlocked(|session| {
@@ -426,7 +425,14 @@ pub fn list_vault_index(
 }
 
 #[tauri::command]
-pub fn get_item_detail(state: State<'_, AppState>, item_id: String) -> VaultResult<ItemDetailDto> {
+pub fn list_vault_index(
+    state: State<'_, AppState>,
+    input: ListVaultIndexInput,
+) -> VaultResult<VaultIndexDto> {
+    list_vault_index_impl(&state, input)
+}
+
+pub fn get_item_detail_impl(state: &AppState, item_id: String) -> VaultResult<ItemDetailDto> {
     state.with_unlocked_readonly(|session| {
         let raw = state
             .db
@@ -479,6 +485,11 @@ pub fn get_item_detail(state: State<'_, AppState>, item_id: String) -> VaultResu
             updated_at: raw.updated_at,
         })
     })
+}
+
+#[tauri::command]
+pub fn get_item_detail(state: State<'_, AppState>, item_id: String) -> VaultResult<ItemDetailDto> {
+    get_item_detail_impl(&state, item_id)
 }
 
 fn validate_save_item_bounds(input: &SaveItemInput) -> VaultResult<()> {
@@ -554,9 +565,8 @@ pub fn validate_totp_or_skip(secret: &SecretPayload) {
     }
 }
 
-#[tauri::command]
-pub fn save_item(
-    state: State<'_, AppState>,
+pub fn save_item_impl(
+    state: &AppState,
     mut input: SaveItemInput,
 ) -> VaultResult<CachedItemOverview> {
     validate_save_item_bounds(&input)?;
@@ -690,7 +700,14 @@ pub fn save_item(
 }
 
 #[tauri::command]
-pub fn delete_item(state: State<'_, AppState>, item_id: String) -> VaultResult<()> {
+pub fn save_item(
+    state: State<'_, AppState>,
+    input: SaveItemInput,
+) -> VaultResult<CachedItemOverview> {
+    save_item_impl(&state, input)
+}
+
+pub fn delete_item_impl(state: &AppState, item_id: String) -> VaultResult<()> {
     state.with_unlocked_mut(|session| {
         let deleted = state.db.with_conn(|conn| Ok(delete_item_row(conn, &item_id)?))?;
         if deleted > 0 {
@@ -702,7 +719,11 @@ pub fn delete_item(state: State<'_, AppState>, item_id: String) -> VaultResult<(
 }
 
 #[tauri::command]
-pub fn save_folder(state: State<'_, AppState>, input: SaveFolderInput) -> VaultResult<FolderDto> {
+pub fn delete_item(state: State<'_, AppState>, item_id: String) -> VaultResult<()> {
+    delete_item_impl(&state, item_id)
+}
+
+pub fn save_folder_impl(state: &AppState, input: SaveFolderInput) -> VaultResult<FolderDto> {
     let trimmed = input.name.trim().to_string();
     if trimmed.is_empty() {
         return Err(VaultError::validation(
@@ -748,7 +769,11 @@ pub fn save_folder(state: State<'_, AppState>, input: SaveFolderInput) -> VaultR
 }
 
 #[tauri::command]
-pub fn delete_folder(state: State<'_, AppState>, id: String) -> VaultResult<()> {
+pub fn save_folder(state: State<'_, AppState>, input: SaveFolderInput) -> VaultResult<FolderDto> {
+    save_folder_impl(&state, input)
+}
+
+pub fn delete_folder_impl(state: &AppState, id: String) -> VaultResult<()> {
     state.with_unlocked_mut(|session| {
         let removed = state.db.with_conn(|conn| Ok(delete_folder_row(conn, &id)?))?;
         if removed > 0 {
@@ -762,4 +787,9 @@ pub fn delete_folder(state: State<'_, AppState>, id: String) -> VaultResult<()> 
         }
         Ok(())
     })
+}
+
+#[tauri::command]
+pub fn delete_folder(state: State<'_, AppState>, id: String) -> VaultResult<()> {
+    delete_folder_impl(&state, id)
 }
