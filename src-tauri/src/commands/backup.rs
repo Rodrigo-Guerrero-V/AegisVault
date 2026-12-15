@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -800,12 +801,15 @@ pub async fn restore_encrypted_backup(
     })
 }
 
-#[tauri::command]
-pub async fn import_encrypted_backup(
-    app: AppHandle,
-    state: State<'_, AppState>,
+pub async fn import_encrypted_backup_with_path<F, Fut>(
+    state: &AppState,
     input: ImportBackupInput,
-) -> VaultResult<ImportBackupStatsDto> {
+    pick_file: F,
+) -> VaultResult<ImportBackupStatsDto>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = VaultResult<PathBuf>>,
+{
     if state.is_locked() {
         return Err(VaultError::locked());
     }
@@ -880,23 +884,8 @@ pub async fn import_encrypted_backup(
         }
         Ok(())
     })?;
-    state.reset_unlock_backoff();
 
-    let picked = tokio::task::spawn_blocking(move || {
-        app.dialog()
-            .file()
-            .add_filter("Respaldo AegisVault", &["aegisvault"])
-            .blocking_pick_file()
-    })
-    .await
-    .map_err(|_| VaultError::internal("Diálogo de importación interrumpido."))?;
-
-    let Some(file_path) = picked else {
-        return Err(VaultError::dialog_cancelled());
-    };
-    let source_path = file_path
-        .into_path()
-        .map_err(|_| VaultError::validation("Ruta de archivo no válida."))?;
+    let source_path = pick_file().await?;
 
     let _kdf_permit = state
         .kdf_semaphore
@@ -912,10 +901,7 @@ pub async fn import_encrypted_backup(
     .map_err(|_| VaultError::internal("Hilo de importación interrumpido."))?;
 
     let snapshot = match snapshot_res {
-        Ok(snap) => {
-            state.reset_unlock_backoff();
-            snap
-        }
+        Ok(snap) => snap,
         Err(err) => {
             if err.code == ErrorCode::InvalidCredentials {
                 state.record_unlock_failure();
@@ -924,11 +910,39 @@ pub async fn import_encrypted_backup(
         }
     };
 
-    state.with_unlocked_mut(|session| {
+    let stats = state.with_unlocked_mut(|session| {
         let stats = state.db.with_conn(|conn| {
             persist_snapshot_with_remap(conn, &snapshot, &session.subkeys)
         })?;
         hydrate_session_index(&state.db, session)?;
         Ok(stats)
+    })?;
+    state.reset_unlock_backoff();
+    Ok(stats)
+}
+
+#[tauri::command]
+pub async fn import_encrypted_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: ImportBackupInput,
+) -> VaultResult<ImportBackupStatsDto> {
+    import_encrypted_backup_with_path(&state, input, move || async move {
+        let picked = tokio::task::spawn_blocking(move || {
+            app.dialog()
+                .file()
+                .add_filter("Respaldo AegisVault", &["aegisvault"])
+                .blocking_pick_file()
+        })
+        .await
+        .map_err(|_| VaultError::internal("Diálogo de importación interrumpido."))?;
+
+        let Some(file_path) = picked else {
+            return Err(VaultError::dialog_cancelled());
+        };
+        file_path
+            .into_path()
+            .map_err(|_| VaultError::validation("Ruta de archivo no válida."))
     })
+    .await
 }

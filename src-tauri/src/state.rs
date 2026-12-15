@@ -237,6 +237,21 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
+    pub fn unlock_failed_attempts_for_test(&self) -> u32 {
+        self.unlock_throttle
+            .lock()
+            .map(|g| g.failed_attempts)
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub fn expire_unlock_backoff_window_for_test(&self) {
+        if let Ok(mut guard) = self.unlock_throttle.lock() {
+            guard.locked_until = None;
+        }
+    }
+
     pub fn set_approved_restore_path(&self, path: Option<PathBuf>) -> VaultResult<()> {
         let mut guard = self
             .approved_restore_path

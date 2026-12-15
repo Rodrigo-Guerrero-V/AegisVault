@@ -204,8 +204,9 @@ mod phase2_tests {
     use crate::commands::{
         auth::{migrate_v1_to_v2, open_security_prefs},
         backup::{
-            collect_export_snapshot, ensure_aegisvault_extension, persist_snapshot_with_remap,
-            read_bounded_backup_file, write_backup_file_safely,
+            collect_export_snapshot, ensure_aegisvault_extension, import_encrypted_backup_with_path,
+            persist_snapshot_with_remap, read_bounded_backup_file, write_backup_file_safely,
+            ImportBackupInput,
         },
         vault::{decrypt_item_secret, hydrate_session_index, OverviewPayload, SecretPayload},
     };
@@ -745,5 +746,209 @@ mod phase2_tests {
 
         drop(state);
         let _ = std::fs::remove_file(&temp_db_path);
+    }
+
+    fn setup_import_backoff_fixture(
+        master_password: &str,
+        backup_password: &str,
+    ) -> (AppState, std::path::PathBuf, std::path::PathBuf) {
+        let temp_db_path =
+            std::env::temp_dir().join(format!("aegis_import_test_{}.db", Uuid::new_v4()));
+        let temp_bak_path =
+            std::env::temp_dir().join(format!("aegis_import_test_{}.aegisvault", Uuid::new_v4()));
+
+        let db = VaultDb::open_at(&temp_db_path).unwrap();
+        let params = KdfParams {
+            mem_kib: 8_192,
+            iterations: 1,
+            parallelism: 1,
+        };
+        let salt = generate_salt();
+        let mk = derive_key_argon2id(master_password, &salt, params).unwrap();
+        let vk = generate_random_key();
+        let aad = mk_wrap_aad(
+            CURRENT_SCHEMA_VERSION,
+            &salt,
+            params.mem_kib,
+            params.iterations,
+            params.parallelism,
+        );
+        let wrapped = wrap_vault_key(&mk, &vk, &aad).unwrap();
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO vault_config (
+                    id, schema_version, kdf_salt, kdf_mem_kib, kdf_iterations, kdf_parallelism,
+                    mk_wrapped_vk, mk_wrap_nonce, hello_enabled, lock_timeout_secs, clipboard_ttl_secs,
+                    created_at, updated_at
+                ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 300, 25, 100, 100)",
+                params![
+                    CURRENT_SCHEMA_VERSION as i64,
+                    salt,
+                    params.mem_kib as i64,
+                    params.iterations as i64,
+                    params.parallelism as i64,
+                    wrapped.ciphertext,
+                    wrapped.nonce,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let snap = BackupSnapshot {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            exported_at: 200,
+            folders: vec![],
+            items: vec![BackupItemRecord {
+                id: Uuid::new_v4().to_string(),
+                folder_id: None,
+                item_type: "note".into(),
+                favorite: false,
+                overview: OverviewPayload {
+                    title: "Nota importada".into(),
+                    subtitle: "backup".into(),
+                    urls: vec![],
+                    tags: vec![],
+                },
+                secret: SecretPayload::Note {
+                    body: "contenido-secreto".into(),
+                },
+                created_at: 200,
+                updated_at: 200,
+            }],
+        };
+        let bytes = seal_backup_bytes(&snap, backup_password, params, 200).unwrap();
+        write_backup_file_safely(&temp_bak_path, &bytes).unwrap();
+
+        let state = AppState::new(db, 300, 25);
+        state.install_unlocked_key(vk, 300, 25, true).unwrap();
+        (state, temp_db_path, temp_bak_path)
+    }
+
+    #[test]
+    fn import_without_master_password_is_rejected() {
+        let master = "MasterPasswordSegura#2026";
+        let backup_pw = "BackupPasswordSegura#2026";
+        let (state, temp_db_path, temp_bak_path) =
+            setup_import_backoff_fixture(master, backup_pw);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let bak_for_picker = temp_bak_path.clone();
+        let err = rt
+            .block_on(import_encrypted_backup_with_path(
+                &state,
+                ImportBackupInput {
+                    master_password: String::new(),
+                    backup_password: backup_pw.into(),
+                },
+                || async move { Ok(bak_for_picker) },
+            ))
+            .unwrap_err();
+
+        assert_eq!(err.code, ErrorCode::ValidationError);
+        assert_eq!(state.unlock_failed_attempts_for_test(), 0);
+
+        drop(state);
+        let _ = std::fs::remove_file(&temp_db_path);
+        let _ = std::fs::remove_file(&temp_bak_path);
+    }
+
+    #[test]
+    fn import_with_wrong_master_password_records_failure() {
+        let master = "MasterPasswordSegura#2026";
+        let backup_pw = "BackupPasswordSegura#2026";
+        let (state, temp_db_path, temp_bak_path) =
+            setup_import_backoff_fixture(master, backup_pw);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let bak_for_picker = temp_bak_path.clone();
+        let err = rt
+            .block_on(import_encrypted_backup_with_path(
+                &state,
+                ImportBackupInput {
+                    master_password: "WrongMasterPassword#2026".into(),
+                    backup_password: backup_pw.into(),
+                },
+                || async move { Ok(bak_for_picker) },
+            ))
+            .unwrap_err();
+
+        assert_eq!(err.code, ErrorCode::InvalidCredentials);
+        assert_eq!(state.unlock_failed_attempts_for_test(), 1);
+        assert_eq!(
+            state.check_unlock_backoff().unwrap_err().code,
+            ErrorCode::RateLimited
+        );
+
+        drop(state);
+        let _ = std::fs::remove_file(&temp_db_path);
+        let _ = std::fs::remove_file(&temp_bak_path);
+    }
+
+    #[test]
+    fn import_with_correct_master_and_wrong_backup_password_escalates_backoff() {
+        let master = "MasterPasswordSegura#2026";
+        let backup_pw = "BackupPasswordSegura#2026";
+        let (state, temp_db_path, temp_bak_path) =
+            setup_import_backoff_fixture(master, backup_pw);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let bak1 = temp_bak_path.clone();
+        let err1 = rt
+            .block_on(import_encrypted_backup_with_path(
+                &state,
+                ImportBackupInput {
+                    master_password: master.into(),
+                    backup_password: "WrongBackupPassword#1".into(),
+                },
+                || async move { Ok(bak1) },
+            ))
+            .unwrap_err();
+        assert_eq!(err1.code, ErrorCode::InvalidCredentials);
+        assert_eq!(state.unlock_failed_attempts_for_test(), 1);
+        assert_eq!(
+            state.check_unlock_backoff().unwrap_err().code,
+            ErrorCode::RateLimited
+        );
+
+        // Simula el paso de la ventana de espera de 1s sin dormir en el test;
+        // en el segundo intento la contraseña maestra correcta NO debe reiniciar el contador.
+        state.expire_unlock_backoff_window_for_test();
+        let bak2 = temp_bak_path.clone();
+        let err2 = rt
+            .block_on(import_encrypted_backup_with_path(
+                &state,
+                ImportBackupInput {
+                    master_password: master.into(),
+                    backup_password: "WrongBackupPassword#2".into(),
+                },
+                || async move { Ok(bak2) },
+            ))
+            .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::InvalidCredentials);
+        assert_eq!(state.unlock_failed_attempts_for_test(), 2);
+
+        // Solo tras una importación completamente exitosa se reinicia el contador.
+        state.expire_unlock_backoff_window_for_test();
+        let bak3 = temp_bak_path.clone();
+        let stats = rt
+            .block_on(import_encrypted_backup_with_path(
+                &state,
+                ImportBackupInput {
+                    master_password: master.into(),
+                    backup_password: backup_pw.into(),
+                },
+                || async move { Ok(bak3) },
+            ))
+            .unwrap();
+        assert_eq!(stats.items_imported, 1);
+        assert_eq!(state.unlock_failed_attempts_for_test(), 0);
+        assert!(state.check_unlock_backoff().is_ok());
+
+        drop(state);
+        let _ = std::fs::remove_file(&temp_db_path);
+        let _ = std::fs::remove_file(&temp_bak_path);
     }
 }

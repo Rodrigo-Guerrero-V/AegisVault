@@ -187,7 +187,6 @@ export function SettingsSecurityView({ onVaultMutated }: Props) {
         importMasterPass,
         importBackupPass
       );
-      setImportMasterPass("");
       setImportBackupPass("");
       onVaultMutated();
       const skippedTotal = stats.folders_skipped + stats.items_skipped;
@@ -201,6 +200,7 @@ export function SettingsSecurityView({ onVaultMutated }: Props) {
     } catch (err) {
       notifyErr(err);
     } finally {
+      setImportMasterPass("");
       setBusy(false);
     }
   };
