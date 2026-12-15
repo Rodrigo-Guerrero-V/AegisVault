@@ -360,6 +360,9 @@ impl AppState {
                 tracing::error!("Error saneando WAL al bloquear bóveda: {}", err);
             }
             if let Some(handle) = app {
+                if self.capture_protection_enabled() {
+                    crate::platform::window_privacy::apply_window_capture_protection(handle, true);
+                }
                 let _ = handle.emit("vault://locked", LockedEventPayload { reason });
             }
         }
