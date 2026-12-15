@@ -723,4 +723,27 @@ mod phase2_tests {
         assert_eq!(read_back, b"AEGISBAK_TEST_PAYLOAD");
         let _ = std::fs::remove_file(&tmp_path);
     }
+
+    #[test]
+    fn passive_readonly_access_does_not_reset_inactivity_timer() {
+        let temp_db_path =
+            std::env::temp_dir().join(format!("aegis_inactivity_{}.db", Uuid::new_v4()));
+        let db = VaultDb::open_at(&temp_db_path).unwrap();
+        let state = AppState::new(db, 15, 25);
+
+        let vk = generate_random_key();
+        state.install_unlocked_key(vk, 15, 25, true).unwrap();
+
+        // Fijamos una marca de actividad artificialmente en 42 y verificamos que una lectura
+        // pasiva (ej. refresco TOTP) no la altere, mientras que `with_unlocked` sí la actualiza.
+        state.set_last_activity_secs_for_test(42);
+        state.with_unlocked_readonly(|_| Ok(())).unwrap();
+        assert_eq!(state.last_activity_secs(), 42);
+
+        state.with_unlocked(|_| Ok(())).unwrap();
+        assert_ne!(state.last_activity_secs(), 42);
+
+        drop(state);
+        let _ = std::fs::remove_file(&temp_db_path);
+    }
 }

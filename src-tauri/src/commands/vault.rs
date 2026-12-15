@@ -427,7 +427,7 @@ pub fn list_vault_index(
 
 #[tauri::command]
 pub fn get_item_detail(state: State<'_, AppState>, item_id: String) -> VaultResult<ItemDetailDto> {
-    state.with_unlocked(|session| {
+    state.with_unlocked_readonly(|session| {
         let raw = state
             .db
             .with_conn(|conn| Ok(get_raw_item_full(conn, &item_id)?))?

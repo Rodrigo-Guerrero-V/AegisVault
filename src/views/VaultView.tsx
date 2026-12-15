@@ -100,8 +100,10 @@ export function VaultView({ onCopied }: Props) {
     void loadIndex();
   }, [loadIndex]);
 
-  const loadSelectedDetail = useCallback(async (id: string) => {
-    setError(null);
+  const loadSelectedDetail = useCallback(async (id: string, clearError = true) => {
+    if (clearError) {
+      setError(null);
+    }
     try {
       const d = await vaultCommands.getItemDetail(id);
       setDetail(d);
@@ -116,30 +118,23 @@ export function VaultView({ onCopied }: Props) {
       setDetail(null);
       return;
     }
-    void loadSelectedDetail(selectedId);
+    void loadSelectedDetail(selectedId, true);
   }, [selectedId, loadSelectedDetail]);
 
-  // Refresca el contador regresivo TOTP cada segundo si el ítem abierto posee semilla 2FA
+  const hasTotp = Boolean(
+    detail && detail.secret.kind === "login" && detail.secret.totp_uri
+  );
+
+  // Refresca el contador regresivo TOTP cada segundo sin recrear el intervalo ni borrar alertas activas
   useEffect(() => {
-    if (!detail || detail.secret.kind !== "login" || !detail.secret.totp_uri || !selectedId) {
+    if (!hasTotp || !selectedId) {
       return;
     }
     const timer = window.setInterval(() => {
-      void loadSelectedDetail(selectedId);
+      void loadSelectedDetail(selectedId, false);
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [detail, selectedId, loadSelectedDetail]);
-
-  // Registra actividad de usuario ante interacción para el temporizador de bloqueo en Rust
-  useEffect(() => {
-    const ping = () => void vaultCommands.recordUserActivity();
-    window.addEventListener("keydown", ping);
-    window.addEventListener("mousedown", ping);
-    return () => {
-      window.removeEventListener("keydown", ping);
-      window.removeEventListener("mousedown", ping);
-    };
-  }, []);
+  }, [hasTotp, selectedId, loadSelectedDetail]);
 
   const copySecure = async (field: CopyableField) => {
     if (!detail) return;
